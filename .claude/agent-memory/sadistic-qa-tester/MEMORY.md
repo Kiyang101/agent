@@ -1,0 +1,2 @@
+- [Project: Anime Trivia App](project-anime-trivia.md) — Next.js 15 / Prisma / PostgreSQL quiz app, key architecture and constraints
+- [Bugs Found: Anime Trivia](bugs-anime-trivia.md) — confirmed and probable bugs discovered during testing session

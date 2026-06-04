@@ -1,0 +1,22 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Question {
+  id                String   @id @default(cuid())
+  text              String
+  options           String[]
+  correctAnswerIndex Int
+  mal_id            Int
+}
+
+model UserScore {
+  id        String   @id @default(cuid())
+  score     Int
+  createdAt DateTime @default(now())
+}

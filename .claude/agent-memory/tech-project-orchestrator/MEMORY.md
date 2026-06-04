@@ -1,0 +1,1 @@
+- [Anime Trivia Project](project_anime_trivia.md) — Stack, verified build status, locked architecture decisions for the Next.js 15 quiz app (branch: Fluk)
