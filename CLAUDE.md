@@ -2,37 +2,78 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+Anime Trivia — a Next.js 15 (App Router) quiz app. 100 questions across 10 anime are
+served from PostgreSQL; each question is enriched with live cover art / synopsis pulled
+from the Jikan (MyAnimeList) API.
+
 ## Commands
 
 ```bash
-npm run dev      # Start dev server (http://localhost:3000)
-npm run build    # Production build
-npm start        # Serve the production build
-npm run lint     # next lint (no ESLint config is checked in yet — first run will prompt to create one)
-npx tsc --noEmit # Type-check only (tsconfig sets noEmit)
+npm run dev          # dev server at http://localhost:3000
+npm run build        # production build
+npm run typecheck    # tsc --noEmit (strict mode; no test suite exists)
+npm run lint         # next lint / eslint
+
+# Database (Docker Postgres). First-run order matters:
+npm run db:up        # start the postgres:15 container
+npm run db:push      # sync schema.prisma -> DB (no migration files; uses db push)
+npm run db:seed      # insert the 100 questions (tsx prisma/seed.ts)
+npm run db:studio    # browse the DB
+npm run db:down      # stop the container
 ```
 
-There is no test framework configured — no test runner, no test files. Don't assume a `npm test` script works.
+The app will not work until `db:up → db:push → db:seed` have all run. There is no test
+runner configured; `typecheck` is the closest thing to a verification gate.
+
+`postinstall` runs `prisma generate`, so the Prisma client is regenerated on every
+`npm install`. After editing `prisma/schema.prisma`, run `npx prisma generate` (or
+reinstall) and `npm run db:push` to apply changes.
 
 ## Architecture
 
-Single-feature app: an "Anime Explorer & Watchlist" dashboard. The entire UI is intentionally just a handful of files (it was generated in one pass from `prompt.md`, which is the authoritative spec — read it before making structural changes).
+**Request flow for one quiz:** `QuizClient` (client component) → `GET /api/questions`
+returns 10 randomly-shuffled questions → as the user advances, the client lazily fetches
+`GET /api/anime/[malId]` per question → that route delegates to `getAnimeContext()` in
+[lib/jikan.ts](lib/jikan.ts), which wraps Jikan. The question DB never stores anime
+metadata; only the `mal_id` link. Everything visual about an anime is fetched at request
+time and cached.
 
-**Data flow (Server → Client):**
-- `app/page.tsx` is an async **Server Component**. It fetches currently-airing anime from the Jikan API v4 (`https://api.jikan.moe/v4/seasons/now`), then passes the result down as a prop to the client component. It does no rendering of its own beyond `<AnimeExplorer animeList={...} />`.
-- `components/AnimeExplorer.tsx` is the **Client Component** (`'use client'`) that owns *all* interactivity: search filtering, watchlist state, and layout. `AnimeCard` and `WatchlistSidebar` are sub-components defined in the same file. Inline SVG icon components live at the top of this file.
-- `types/anime.ts` holds the strict Jikan v4 interfaces shared across the boundary.
+**Jikan rate-limit defense lives in exactly one place.** Jikan allows ~3 req/sec. The
+only protection is `next: { revalidate: 3600 }` on the `fetch` inside `getAnimeContext()`,
+which leans on Next.js's server fetch cache so each `mal_id` hits Jikan at most once per
+hour. Because of this, `app/api/anime/[malId]/route.ts` must **not** be `force-dynamic` —
+making it dynamic would disable the cache and risk rate-limit bans.
 
-**Server fetch contract (do not break these):**
-- The fetch uses `next: { revalidate: 3600 }` (1-hour ISR). This is deliberate — Jikan rate-limits aggressively (429). Removing the cache will cause failures under any real traffic.
-- On *any* failure (non-OK status, bad JSON, missing `data` array, thrown error) `page.tsx` returns `[]` rather than throwing. `AnimeExplorer` treats `animeList.length === 0` as the "Service Temporarily Unavailable" state. Preserve this graceful-degradation path — don't introduce error throws that crash the route.
+**`getAnimeContext()` never throws.** On any failure (network, non-200, rate limit,
+missing data) it returns a well-formed `fallbackContext` ("Unknown Anime", null fields).
+The client and `ContextCard` rely on this — they handle null fields, not exceptions.
+Preserve this total-function contract when editing it.
 
-**Hydration-safe localStorage pattern (do not "simplify"):**
-The watchlist persists to `localStorage` under the key `anime-explorer-watchlist`. State is intentionally initialized to an empty array and `localStorage` is read only inside a `useEffect` gated by a `mounted` flag; before mount the component renders a placeholder grid. This avoids SSR/client hydration mismatches. Do not move the `localStorage` read into the `useState` initializer.
+**Randomization requires `force-dynamic`.** `app/api/questions/route.ts` is
+`export const dynamic = "force-dynamic"` because the Fisher–Yates shuffle must run per
+request; otherwise Next would statically cache one fixed ordering at build time.
+
+**Shared types are the API↔client contract.** [lib/types.ts](lib/types.ts) defines
+`QuizQuestion`, `AnimeContext`, `QuestionsResponse`. API route responses and client state
+are typed against these — change a shape here and update both sides together.
+
+**Prisma client is a hot-reload-safe singleton** ([lib/prisma.ts](lib/prisma.ts)): cached
+on `globalThis` in non-production so HMR doesn't exhaust the connection pool. Always import
+`{ prisma }` from this module; never `new PrismaClient()` elsewhere.
+
+**Grading is client-side.** `/api/questions` ships `correctAnswerIndex` in the payload and
+`QuizClient` checks answers locally. There is no server-side answer validation — fine for a
+trivia toy, but relevant if you ever add anti-cheat or authoritative scoring.
+
+**Score persistence is best-effort.** `ScoreSummary` POSTs the final score to
+`/api/scores` exactly once (guarded by `postedRef`) and swallows failures — a flaky network
+never blocks the results screen. `UserScore` rows are write-mostly; nothing in the UI reads
+the top-10 `GET /api/scores` yet.
 
 ## Conventions
 
-- **Zero runtime dependencies beyond core Next.js/React.** Icons are hand-written inline SVG components — do **not** add icon packages (e.g. `lucide-react`) or other UI libraries.
-- **Tailwind CSS v4**, config-less: enabled via `@import "tailwindcss"` in `app/globals.css` and the `@tailwindcss/postcss` plugin. There is no `tailwind.config.js`. Note the v4 utility names already in use (`bg-linear-to-*` not `bg-gradient-to-*`, `aspect-2/3`) — match that syntax.
-- **Strict TypeScript, no `any`.** Untrusted/external data is typed `unknown` and narrowed (see the fetch parsing in `page.tsx`); null API fields are guarded (`anime.score ?? "N/A"`).
-- **Path alias:** `@/*` maps to the repo root (e.g. `@/components/AnimeExplorer`, `@/types/anime`).
+- Path alias `@/*` maps to the repo root (e.g. `@/lib/prisma`, `@/components/QuizClient`).
+- Next.js 15: dynamic route `params` are async — they must be `await`ed (see the
+  `[malId]` route).
+- `DATABASE_URL` (in `.env`, mirrored by `.env.example`) must match the credentials in
+  `docker-compose.yml` (`anime_user` / `anime_password` / `anime_db`).
